@@ -77,10 +77,10 @@ local NOT_WEAPON = {
 	Flashlight = true, Key = true, Keycard = true, Bag = true,
 }
 
-local UI_BG      = Color3.fromRGB(15, 17, 27)
-local CARD_BG    = Color3.fromRGB(23, 26, 38)
-local ROW_BG     = Color3.fromRGB(31, 35, 50)
-local ACCENT     = Color3.fromRGB(126, 170, 255)
+local UI_BG      = Color3.fromRGB(12, 14, 22)
+local CARD_BG    = Color3.fromRGB(20, 23, 34)
+local ROW_BG     = Color3.fromRGB(28, 32, 46)
+local ACCENT     = Color3.fromRGB(140, 185, 255)
 local TXT        = Color3.fromRGB(237, 240, 248)
 local TXT_DIM    = Color3.fromRGB(122, 132, 156)
 local GROUP_COL  = {
@@ -730,9 +730,10 @@ local lastAimDist = nil      -- 过冲检测
 local lockInst, lockTs = nil, 0
 local aimOnSince = 0
 local aimStallT = nil
+local aimSmoothX, aimSmoothY = nil, nil  -- 目标屏幕坐标低通
 
-local AIM_MAX_STEP = 12      -- 每帧最多 12px（6 太肉，用户反馈"没效果"）
-local AIM_DEADZONE = 2.5     -- 死区
+local AIM_MAX_STEP = 8      -- 每帧最多 8px（12 会抖）
+local AIM_DEADZONE = 5      -- 死区加大，压掉整数像素抖动
 
 
 local function aimStep()
@@ -791,6 +792,7 @@ local function aimStep()
 		lastAimDist = nil
 		lockInst = nil
 		aimOnSince = 0
+		aimSmoothX, aimSmoothY = nil, nil
 		return
 	end
 
@@ -833,7 +835,15 @@ local function aimStep()
 	end
 
 	local cx, cy = VIEW.X / 2, VIEW.Y / 2
-	local dx, dy = wp.X - cx, wp.Y - cy
+	-- 目标屏幕坐标做一阶低通：mousemoverel 只吃整数像素，
+	-- 直接用原始坐标会被反复量化成抖动，所以先平滑再取位移
+	if aimSmoothX then
+		aimSmoothX = aimSmoothX + (wp.X - aimSmoothX) * 0.35
+		aimSmoothY = aimSmoothY + (wp.Y - aimSmoothY) * 0.35
+	else
+		aimSmoothX, aimSmoothY = wp.X, wp.Y
+	end
+	local dx, dy = aimSmoothX - cx, aimSmoothY - cy
 	local d = math.sqrt(dx * dx + dy * dy)
 
 	if d < AIM_DEADZONE then
@@ -851,7 +861,7 @@ local function aimStep()
 	-- 帧率归一化 + 增益上限 0.34（原来 0.55 太高，必然过冲）
 	local dt = math.clamp(nowT - lastAimT, 0.005, 0.06)
 	lastAimT = nowT
-	local base = 0.46 - (CFG.smooth - 1) / 99 * 0.42
+	local base = 0.38 - (CFG.smooth - 1) / 99 * 0.34
 	local alpha = 1 - (1 - base) ^ (dt * 60)
 
 	local mx, my = dx * alpha, dy * alpha
@@ -934,7 +944,7 @@ RunService.RenderStepped:Connect(function()
 end)
 
 --==================== 灵动岛 ====================
-local ISL_W, ISL_H = 214, 48
+local ISL_W, ISL_H = 200, 44
 local PAN_W, PAN_H = 360, 596
 
 -- 手机视口小，面板高度不能写死，否则超出屏幕底部就够不到
@@ -945,7 +955,7 @@ local function panelSize()
 	local w = math.clamp(vw - 40, 260, PAN_W)
 	return w, h
 end
-local R_COLLAPSE, R_OPEN = 24, 20
+local R_COLLAPSE, R_OPEN = 22, 18
 
 local uiGui = new("ScreenGui", {
 	Name = "MechaUI", ResetOnSpawn = false, IgnoreGuiInset = true,
@@ -1052,13 +1062,13 @@ local dotGlow = new("Frame", {
 }, dotWrap)
 corner(dotGlow, 12)
 local dot = new("Frame", {
-	Size = UDim2.fromOffset(8, 8), Position = UDim2.fromOffset(8, 8),
+	Size = UDim2.fromOffset(9, 9), Position = UDim2.fromOffset(7.5, 7.5),
 	BackgroundColor3 = Color3.fromRGB(64, 226, 138), BorderSizePixel = 0,
 }, dotWrap)
 corner(dot, 4)
 
 local ttl = new("TextLabel", {
-	Text = "机械脚本", Font = Enum.Font.GothamBold, TextSize = 15,
+	Text = "机械脚本", Font = Enum.Font.GothamBlack, TextSize = 16,
 	TextColor3 = TXT, BackgroundTransparency = 1,
 	Position = UDim2.fromOffset(46, 0), Size = UDim2.new(1, -108, 0, ISL_H),
 	TextXAlignment = Enum.TextXAlignment.Left,
@@ -1217,8 +1227,8 @@ local function makeGroup(title)
 		BackgroundColor3 = CARD_BG, BackgroundTransparency = 0.12,
 		BorderSizePixel = 0, LayoutOrder = order,
 	}, body)
-	corner(g, 14)
-	stroke(g, Color3.fromRGB(52, 58, 74), 1, 0.5)
+	corner(g, 16)
+	stroke(g, Color3.fromRGB(56, 64, 84), 1, 0.62)
 	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, g)
 	new("UIPadding", {
 		PaddingTop = UDim.new(0, 7), PaddingBottom = UDim.new(0, 7),
