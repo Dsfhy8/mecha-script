@@ -29,6 +29,7 @@ _G.MechaAim = false
 local uiHidden = false   -- 反录屏：true 时隐藏全部 UI（透视/圈/面板）
 
 local uiOpened = false   -- 面板是否展开（展开时禁止自瞄，避免抢鼠标）
+local isForcedUnlock = false  -- 手动强制放鼠标（G 键）
 
 --==================== 设备检测 ====================
 local IS_MOBILE = (UIS.TouchEnabled and not UIS.KeyboardEnabled) or false
@@ -899,6 +900,16 @@ RunService.RenderStepped:Connect(function()
 	if not alive() then return end
 	pcall(renderEsp)
 	pcall(updateRadar)
+	-- 只在按了 G 的时候才释放鼠标。
+	-- 第一人称下放开鼠标就没法转视角，所以绝不能自动放。
+	if isForcedUnlock then
+		pcall(function()
+			if UIS.MouseBehavior ~= Enum.MouseBehavior.Default then
+				UIS.MouseBehavior = Enum.MouseBehavior.Default
+			end
+			if not UIS.MouseIconEnabled then UIS.MouseIconEnabled = true end
+		end)
+	end
 	pcall(aimStep)
 end)
 
@@ -1507,6 +1518,14 @@ makeToggle(gEsp.inner, "捡枪提醒（谁捡了枪）", true, function(v) CFG.g
 makeSlider(gEsp.inner, "捡枪标记持续", 5, 90, 30, "s", function(v) CFG.gunMarkSec = v end)
 
 local gFun = makeGroup("趣味")
+local tglMouse = makeToggle(gFun.inner, "释放鼠标（也可按 G）", false, function(v)
+	isForcedUnlock = v
+	pcall(function()
+		UIS.MouseBehavior = v and Enum.MouseBehavior.Default or Enum.MouseBehavior.LockCenter
+		UIS.MouseIconEnabled = v
+	end)
+	pushToast(v and "鼠标已释放，可以点面板了" or "鼠标已锁回准星")
+end)
 makeToggle(gFun.inner, "右下角雷达", true, function(v) CFG.radar = v end)
 makeToggle(gFun.inner, "杀手靠近屏幕泛红", true, function(v) CFG.dangerWarn = v end)
 makeSlider(gFun.inner, "危险判定距离", 10, 80, 30, "m", function(v) CFG.dangerDist = v end)
@@ -1614,9 +1633,49 @@ pcall(function()
 end)
 
 --==================== 热键 =====================
+-- 第一人称下鼠标被锁死，点不到面板，所以所有功能都必须能用键盘开
 UIS.InputBegan:Connect(function(input, gp)
-	if gp then return end
 	if not alive() then return end
+	local k = input.KeyCode
+
+	-- G：强制放出/收回鼠标（面板点不到时按这个）
+	if k == Enum.KeyCode.G then
+		isForcedUnlock = not isForcedUnlock
+		pcall(function()
+			UIS.MouseBehavior = isForcedUnlock and Enum.MouseBehavior.Default or Enum.MouseBehavior.LockCenter
+			UIS.MouseIconEnabled = isForcedUnlock
+		end)
+		pcall(function() tglMouse.set(isForcedUnlock) end)
+		pushToast(isForcedUnlock and "鼠标已释放（G 锁回去）" or "鼠标已锁回准星")
+		return
+	end
+
+	-- 功能直通键，不依赖鼠标
+	if k == Enum.KeyCode.F1 then
+		CFG.enabled = not CFG.enabled
+		pushToast(CFG.enabled and "透视：开" or "透视：关")
+		return
+	elseif k == Enum.KeyCode.F2 then
+		_G.MechaAim = not _G.MechaAim
+		if not _G.MechaAim then aimHeld = false end
+		pcall(function() tglAim.set(_G.MechaAim) end)
+		pushToast(_G.MechaAim and "自瞄：开" or "自瞄：关")
+		return
+	elseif k == Enum.KeyCode.F3 then
+		CFG.onlyImportant = not CFG.onlyImportant
+		pushToast(CFG.onlyImportant and "只看杀手/警长：开" or "只看杀手/警长：关")
+		return
+	elseif k == Enum.KeyCode.F4 then
+		CFG.showBots = not CFG.showBots
+		pushToast(CFG.showBots and "显示人机：开" or "显示人机：关")
+		return
+	elseif k == Enum.KeyCode.F5 then
+		CFG.radar = not CFG.radar
+		pushToast(CFG.radar and "雷达：开" or "雷达：关")
+		return
+	end
+
+	if gp then return end
 	if input.KeyCode == Enum.KeyCode.RightShift then
 		setOpened(not uiOpened)
 	elseif input.KeyCode == Enum.KeyCode.F6 then
