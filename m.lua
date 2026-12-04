@@ -52,6 +52,7 @@ local CFG = {
 	-- 掉落枪 / 捡枪提醒
 	showGuns = true,          -- 在地上标出掉落枪
 	gunAlert = true,          -- 有人捡枪时提醒 + 标记
+	gunAlertMode = "important", -- important=只报平民捡走警长/警察的枪；all=报所有捡枪
 	gunMarkSec = 30,          -- 标记持续秒数
 	-- 趣味
 	rainbowLine = false,
@@ -114,17 +115,29 @@ end
 
 --==================== 清理旧实例 ====================
 local PARENT = uiParent()
-for _, nm in ipairs({ "HyoukaESP", "HyoukaUI", "MechaESP", "MechaUI" }) do
-	pcall(function()
-		local old = PARENT:FindFirstChild(nm)
-		if old then old:Destroy() end
-	end)
+-- v21 修：旧版只清了 4 个固定名字，MechaHud / MechaGun / MechaToast 从来没被清过。
+-- 上一份注入留下的 MechaHud 里那个准星圈会冻在屏幕上（旧脚本代际号失效后不再刷新，
+-- 但 Frame.Visible 保持最后状态），于是新开自瞄 = 两个圈。改成按名字前缀全清。
+local function killOld(parent)
+	if not parent then return end
+	local ok, kids = pcall(function() return parent:GetChildren() end)
+	if not ok or not kids then return end
+	for _, c in ipairs(kids) do
+		local nm = c.Name
+		if nm:sub(1, 5) == "Mecha" or nm:sub(1, 6) == "Hyouka" then
+			pcall(function() c:Destroy() end)
+		end
+	end
 end
+killOld(PARENT)
+pcall(function() killOld(LP:FindFirstChild("PlayerGui")) end)
+-- Drawing 对象不属于任何 Gui，只能靠登记表回收。
+-- getgenv() 在 Solara 里每次 execute_script 都隔离，老代码用 getgenv 存表等于永远拿不回来，
+-- 必须放在共享的 _G 里。
 pcall(function()
-	local g = getgenv and getgenv()
-	if g and g.MechaDrawing then
-		for _, d in pairs(g.MechaDrawing) do pcall(function() d:Remove() end) end
-		g.MechaDrawing = nil
+	if _G.MechaDrawing then
+		for _, d in pairs(_G.MechaDrawing) do pcall(function() d:Remove() end) end
+		_G.MechaDrawing = nil
 	end
 end)
 
@@ -208,7 +221,6 @@ local gunGui = new("ScreenGui", {
 }, PARENT)
 
 local gunPool = {}          -- [inst] = { tag = TextLabel }
-local pickupMark = {}       -- [playerName] = { gun = "x", t = clock }
 local toasts = {}           -- 顶部滚动提示
 
 local function gunTag(inst)
@@ -232,115 +244,137 @@ local toastGui = new("ScreenGui", {
 	DisplayOrder = 1030, ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 }, PARENT)
 local toastFrame = new("Frame", {
-	Size = UDim2.fromOffset(440, 46), Position = UDim2.new(0.5, -220, 0, 70),
+	Size = UDim2.fromOffset(360, 30), Position = UDim2.new(0.5, -180, 0, 62),
 	BackgroundColor3 = Color3.fromRGB(255, 205, 0), BackgroundTransparency = 0.08,
 	BorderSizePixel = 0, Visible = false, ZIndex = 10,
 }, toastGui)
-corner(toastFrame, 12)
+corner(toastFrame, 15)
 local toastStroke = stroke(toastFrame, Color3.fromRGB(120, 80, 0), 2, 0)
 local toastLabel = new("TextLabel", {
-	Text = "", Font = Enum.Font.GothamBlack, TextSize = 17,
+	Text = "", Font = Enum.Font.GothamBold, TextSize = 12.5,
 	TextColor3 = Color3.fromRGB(25, 18, 0), BackgroundTransparency = 1,
 	Size = UDim2.fromScale(1, 1), ZIndex = 11,
 }, toastFrame)
 
-local function pushToast(text)
+--==================== 顶部提示（单行覆盖，不排队）====================
+-- 旧版 pushToast 里 task.wait 串行闪 3.4 秒，几条同时来就抢同一个 Label，
+-- 还在屏幕中间糊一大片。现在：最新一条直接覆盖上一条，1.6 秒淡出，
+-- 位置固定在顶部偏右一点，不挡视野，也不阻塞任何逻辑。
+local toastToken = 0
+local function pushToast(text, important)
+	toastToken = toastToken + 1
+	local my = toastToken
 	toastLabel.Text = text
+	if important then
+		toastLabel.TextColor3 = Color3.fromRGB(30, 22, 0)
+		toastFrame.BackgroundColor3 = Color3.fromRGB(255, 198, 46)
+	else
+		toastLabel.TextColor3 = Color3.fromRGB(226, 231, 243)
+		toastFrame.BackgroundColor3 = Color3.fromRGB(26, 29, 38)
+	end
+	toastFrame.BackgroundTransparency = 0.08
 	toastFrame.Visible = true
-	toastFrame.BackgroundTransparency = 0.05
-	-- 闪两下抓住注意力
-	for i = 1, 2 do
-		Tween:Create(toastFrame, TweenInfo.new(0.18), { BackgroundTransparency = 0.55 }):Play()
-		task.wait(0.22)
-		Tween:Create(toastFrame, TweenInfo.new(0.18), { BackgroundTransparency = 0.05 }):Play()
-		task.wait(0.22)
-	end
-	task.wait(2.4)
-	Tween:Create(toastFrame, TweenInfo.new(0.5), { BackgroundTransparency = 1 }):Play()
-	task.wait(0.5)
-	if toastLabel.Text == text then toastFrame.Visible = false end
+	task.delay(1.6, function()
+		if my ~= toastToken then return end
+		Tween:Create(toastFrame, TweenInfo.new(0.3), { BackgroundTransparency = 1 }):Play()
+		task.delay(0.32, function()
+			if my == toastToken then toastFrame.Visible = false end
+		end)
+	end)
 end
 
-local function markPickup(who, gunName)
-	pickupMark[who] = { gun = gunName, t = os.clock() }
+--==================== 捡枪提醒（只认「从地上捡走」，不认切枪）====================
+-- 旧版监听「角色里多了一把没见过的 Tool」。问题是：别人的背包不复制给本地客户端，
+-- 所以别人一切枪，角色里就换成一把「没见过的名字」→ 每人切一次枪喊一次；
+-- 时间结束警察进场那波更是刷满屏，把人全挡住了。
+-- 现在改成盯 Workspace.DroppedGuns：
+--   地上的枪实例消失 + 有人身上多了同名的枪 = 真捡。切枪不经过掉落容器，彻底不会误报。
+-- 按你的要求默认只喊关键的那种：平民捡走了警长/警察的枪（那等于告诉你警长没了）。
+local pickupMark = {}          -- [playerName] = { gun, t }  ESP 用它给这个人加高亮
+local droppedReg = {}          -- [Tool实例] = { name, t }
+local pickCd = {}              -- [player|gun] = 上次提示时间，防同一件事连喊
+local pickGlobalT = 0
+local priorityGun = {}         -- [枪名] = "警长" / "警察"：这两个职业身上出现过的枪
+
+local function heldGunName(ch)
+	if not ch then return nil end
+	for _, d in ipairs(ch:GetChildren()) do
+		if d:IsA("Tool") and not NOT_WEAPON[d.Name] then return d.Name end
+	end
+	return nil
+end
+
+local function refreshPriorityGuns()
+	for _, p in ipairs(Players:GetPlayers()) do
+		local role = roleOfPlayer(p)
+		if role == "Sheriff" or role == "Police" then
+			local w = heldGunName(p.Character)
+			if w then priorityGun[w] = (role == "Sheriff") and "警长" or "警察" end
+		end
+	end
+end
+
+local function findHolder(gname)
+	for _, p in ipairs(Players:GetPlayers()) do
+		local ch = p.Character
+		if ch then
+			for _, c in ipairs(ch:GetChildren()) do
+				if c:IsA("Tool") and c.Name == gname then return p end
+			end
+		end
+	end
+	return nil
+end
+
+local function onGunPicked(gname)
+	local holder = findHolder(gname)
+	if not holder or holder == LP then return end
+	local now = os.clock()
+	local role = roleOfPlayer(holder)
+	local ownerCn = priorityGun[gname]
+	local important = (role == "Survivor") and ownerCn ~= nil
+	-- 默认只报关键；切成「全部」才报所有捡枪
+	if CFG.gunAlertMode ~= "all" and not important then return end
+	local key = holder.Name .. "|" .. gname
+	if pickCd[key] and now - pickCd[key] < 8 then return end
+	if now - pickGlobalT < 1.0 then return end
+	pickCd[key] = now
+	pickGlobalT = now
+	pickupMark[holder.Name] = { gun = gname, t = now, important = important }
 	if CFG.gunAlert then
-		pushToast("⚑ " .. who .. " 捡了 " .. gunName)
-	end
-end
-
--- 判断"新拿到一把枪"：记录每个人已拥有的工具名，只有出现没见过的名字才算捡枪。
--- 这样切枪（Tool 在 Backpack 和 Character 之间来回搬）不会误报。
-local knownTools = {}
-
-local function snapshotTools(plr)
-	local set = {}
-	if plr.Character then
-		for _, c in ipairs(plr.Character:GetChildren()) do
-			if c:IsA("Tool") then set[c.Name] = true end
+		if important then
+			pushToast(string.format("%s 捡走了%s的枪 · %s", holder.Name, ownerCn, gname), true)
+		else
+			pushToast(string.format("%s 捡了 %s", holder.Name, gname), false)
 		end
 	end
-	local bp = plr:FindFirstChild("Backpack")
-	if bp then
-		for _, c in ipairs(bp:GetChildren()) do
-			if c:IsA("Tool") then set[c.Name] = true end
+end
+
+local function scanDropped()
+	local box = workspace:FindFirstChild("DroppedGuns")
+	if not box then return end
+	for _, g in ipairs(box:GetChildren()) do
+		if g:IsA("Tool") and not droppedReg[g] then
+			droppedReg[g] = { name = g.Name, t = os.clock() }
 		end
 	end
-	knownTools[plr.Name] = set
-	return set
-end
-
-local function watchPlayerGuns(plr)
-	plr.CharacterAdded:Connect(function()
-		task.wait(1.0)
-		snapshotTools(plr)
-	end)
-	if plr.Character then snapshotTools(plr) end
-
-	-- 角色里新增工具
-	local function bindChar(ch)
-		ch.ChildAdded:Connect(function(o)
-			if not o:IsA("Tool") then return end
-			local set = knownTools[plr.Name] or snapshotTools(plr)
-			if set[o.Name] then return end          -- 见过的，切枪而已
-			set[o.Name] = true
-			if not NOT_WEAPON[o.Name] then
-				markPickup(plr.Name, o.Name)
-			end
-		end)
-	end
-	plr.CharacterAdded:Connect(bindChar)
-	if plr.Character then bindChar(plr.Character) end
-
-	-- 背包里新增工具（先捡到包里也算）
-	local function bindPacks()
-		local bp = plr:FindFirstChild("Backpack")
-		if not bp then return end
-		bp.ChildAdded:Connect(function(o)
-			if not o:IsA("Tool") then return end
-			local set = knownTools[plr.Name] or snapshotTools(plr)
-			if set[o.Name] then return end
-			set[o.Name] = true
-			if not NOT_WEAPON[o.Name] then
-				markPickup(plr.Name, o.Name)
-			end
-		end)
-	end
-	plr.ChildAdded:Connect(function(o)
-		if o.Name == "Backpack" then
-			snapshotTools(plr)
-			bindPacks()
+	local now = os.clock()
+	for g, info in pairs(droppedReg) do
+		if g.Parent ~= box then
+			droppedReg[g] = nil
+			-- 0.35 秒内来了又走，当流式复制抖动，不算捡
+			if now - info.t > 0.35 then onGunPicked(info.name) end
 		end
-	end)
-	bindPacks()
+	end
 end
 
-for _, p in ipairs(Players:GetPlayers()) do
-	if p ~= LP then watchPlayerGuns(p) end
-end
-Players.PlayerAdded:Connect(function(p)
-	if p ~= LP then watchPlayerGuns(p) end
+task.spawn(function()
+	while alive() do
+		pcall(refreshPriorityGuns)
+		pcall(scanDropped)
+		task.wait(0.15)
+	end
 end)
-
 --==================== ESP ====================
 local espGui = new("ScreenGui", {
 	Name = "MechaESP", ResetOnSpawn = false, IgnoreGuiInset = true,
@@ -516,7 +550,7 @@ local function renderEsp()
 				end
 				if not vis then txt = txt .. "  墙后" end
 				if marked then
-					txt = "捡枪了！  " .. txt .. "  (" .. mk.gun .. ")"
+					txt = "★ " .. txt .. "  (" .. mk.gun .. ")"
 				end
 				-- 字号自适应：标签高度跟着字号走，手机小字号时紧贴方框顶部
 				local ns = CFG.nameSize
@@ -576,19 +610,26 @@ local function renderEsp()
 	if CFG.showGuns then
 		local dg = workspace:FindFirstChild("DroppedGuns")
 		if dg then
+			-- v22：只标最近的 6 把、60 米内。原来全图每把都出字，一屏全是「▣ xxx 37m」
+			local cand = {}
 			for _, g in ipairs(dg:GetChildren()) do
-				local part = g:IsA("BasePart") and g or g:FindFirstChildWhichIsA("BasePart")
-				if part then
-					local wp, on = CAM:WorldToViewportPoint(part.Position)
-					if on and wp.Z > 0 then
-						local e = gunTag(g)
-						gunAlive[g] = true
-						e.tag.Visible = true
-						e.tag.Position = UDim2.fromOffset(wp.X - 90, wp.Y - 20)
-						e.tag.Size = UDim2.fromOffset(180, 16)
-						local d = me and (part.Position - me.Position).Magnitude or 0
-						e.tag.Text = "▣ " .. tostring(g.Name) .. "  " .. math.floor(d) .. "m"
-					end
+				local bp = g:IsA("BasePart") and g or g:FindFirstChildWhichIsA("BasePart")
+				if bp and me then
+					local dd = (bp.Position - me.Position).Magnitude
+					if dd <= 60 then cand[#cand + 1] = { g = g, part = bp, d = dd } end
+				end
+			end
+			table.sort(cand, function(a, b) return a.d < b.d end)
+			for i = 1, math.min(#cand, 6) do
+				local g, part, dd = cand[i].g, cand[i].part, cand[i].d
+				local wp, on = CAM:WorldToViewportPoint(part.Position)
+				if on and wp.Z > 0 then
+					local e = gunTag(g)
+					gunAlive[g] = true
+					e.tag.Visible = true
+					e.tag.Position = UDim2.fromOffset(wp.X - 90, wp.Y - 20)
+					e.tag.Size = UDim2.fromOffset(180, 16)
+					e.tag.Text = "▣ " .. tostring(g.Name) .. "  " .. math.floor(dd) .. "m"
 				end
 			end
 		end
@@ -726,15 +767,24 @@ local function pickTarget()
 end
 
 local lastAimT = os.clock()
-local lastAimDist = nil      -- 过冲检测
 local lockInst, lockTs = nil, 0
 local aimOnSince = 0
 local aimStallT = nil
-local aimSmoothX, aimSmoothY = nil, nil  -- 目标屏幕坐标低通
+local smX, smY = nil, nil        -- 目标屏幕坐标的轻低通：只压投影噪声，不承担减速
 
-local AIM_MAX_STEP = 8      -- 每帧最多 8px（12 会抖）
-local AIM_DEADZONE = 5      -- 死区加大，压掉整数像素抖动
+-- 抖动的根因（v20 之前一直没解决这个）：
+--   步长 = 误差 × 增益，再被 AIM_MAX_STEP 硬截断。误差一过线就被截成常量，
+--   下一帧误差变小又掉回下面，步长在「上限 / 小值」之间来回跳 → 看着就是抖。
+-- v22 改成「角速度限幅 + 亚像素残差缓冲」：速度连续、不硬截断，
+-- mousemoverel 只吃整像素，所以把零头攒到下一帧一起走，慢速时也不会一格一格地顿。
+local AIM_PX_PER_SEC_MAX = 780     -- 电脑端吸附的最高角速度（像素/秒）
+local AIM_DEADZONE_PX = 3
+local AIM_RESIDUAL_MAX = 3
+local resX, resY = 0, 0
 
+local CAM_DEG_PER_SEC_MAX = 190    -- 手机端相机最高转速（度/秒）
+local CAM_DEADZONE_DEG = 0.7
+local camAimPos = nil              -- 目标世界坐标的低通，抵消对面跑动导致的跳变
 
 local function aimStep()
 	if aimRing then
@@ -776,38 +826,38 @@ local function aimStep()
 		_G.MechaDbg.moved = 0
 		_G.MechaDbg.list = {}
 		for i, x in ipairs(lastTargets) do
-			local part = CFG.aimHead and x.head or x.root
-			local wp, on = CAM:WorldToViewportPoint(part.Position)
+			local part0 = CFG.aimHead and x.head or x.root
+			local wp0, on0 = CAM:WorldToViewportPoint(part0.Position)
 			local sd = -1
-			if on then
-				sd = math.sqrt((wp.X - VIEW.X / 2) ^ 2 + (wp.Y - VIEW.Y / 2) ^ 2)
+			if on0 then
+				sd = math.sqrt((wp0.X - VIEW.X / 2) ^ 2 + (wp0.Y - VIEW.Y / 2) ^ 2)
 			end
 			_G.MechaDbg.list[i] = string.format("%s %dm vis=%s on=%s sd=%.0f",
-				tostring(x.role), math.floor(x.dist), tostring(x.vis), tostring(on), sd)
+				tostring(x.role), math.floor(x.dist), tostring(x.vis), tostring(on0), sd)
 		end
 		_G.MechaDbg.fov = CFG.aimFov
 	end
 
 	if not active then
-		lastAimDist = nil
 		lockInst = nil
 		aimOnSince = 0
-		aimSmoothX, aimSmoothY = nil, nil
+		smX, smY = nil, nil
+		camAimPos = nil
+		resX, resY = 0, 0
 		return
 	end
 
 	local nowT = os.clock()
+	local dt = math.clamp(nowT - lastAimT, 0.001, 0.05)
+	lastAimT = nowT
 
-	-- 防失控保险：只在「连续吸附却一直没靠近」时断开，正常跟随不受影响
+	-- 防失控保险：10 分钟硬上限（正常一局都到不了）
 	if aimOnSince == 0 then aimOnSince = nowT; aimStallT = nil end
 	if (nowT - aimOnSince) > 600 then
-		-- 10 分钟硬上限（正常一局都到不了）
 		_G.MechaAim = false
 		aimOnSince = 0
-		lastAimDist = nil
 		return
 	end
-	-- 卡死检测：距离 5 秒内完全不缩小，才认为失效
 	if aimStallT and (nowT - aimStallT) > 5 then
 		aimOnSince = 0
 		aimStallT = nil
@@ -818,8 +868,8 @@ local function aimStep()
 	if lockInst and (nowT - lockTs) < 0.5 then
 		for _, x in ipairs(lastTargets) do
 			if x.t.inst == lockInst then
-				local part = CFG.aimHead and x.head or x.root
-				local w, on = CAM:WorldToViewportPoint(part.Position)
+				local part0 = CFG.aimHead and x.head or x.root
+				local w, on = CAM:WorldToViewportPoint(part0.Position)
 				if on then tg, wp = x, w end
 				break
 			end
@@ -830,83 +880,79 @@ local function aimStep()
 		if tg then lockInst, lockTs = tg.t.inst, nowT end
 	end
 	if not tg or not wp then
-		lastAimDist = nil
 		return
 	end
 
-	local cx, cy = VIEW.X / 2, VIEW.Y / 2
-	-- 目标屏幕坐标做一阶低通：mousemoverel 只吃整数像素，
-	-- 直接用原始坐标会被反复量化成抖动，所以先平滑再取位移
-	if aimSmoothX then
-		aimSmoothX = aimSmoothX + (wp.X - aimSmoothX) * 0.35
-		aimSmoothY = aimSmoothY + (wp.Y - aimSmoothY) * 0.35
-	else
-		aimSmoothX, aimSmoothY = wp.X, wp.Y
-	end
-	local dx, dy = aimSmoothX - cx, aimSmoothY - cy
-	local d = math.sqrt(dx * dx + dy * dy)
-
-	if d < AIM_DEADZONE then
-		lastAimDist = d
-		return
-	end
-
-	-- 过冲保护：距离没缩小反而变大，说明在发散，本帧停手
-	if lastAimDist and d > lastAimDist + 0.5 then
-		lastAimDist = d
-		return
-	end
-	lastAimDist = d
-
-	-- 帧率归一化 + 增益上限 0.34（原来 0.55 太高，必然过冲）
-	local dt = math.clamp(nowT - lastAimT, 0.005, 0.06)
-	lastAimT = nowT
-	local base = 0.38 - (CFG.smooth - 1) / 99 * 0.34
-	local alpha = 1 - (1 - base) ^ (dt * 60)
-
-	local mx, my = dx * alpha, dy * alpha
-	local m = math.sqrt(mx * mx + my * my)
-	if m > AIM_MAX_STEP then
-		local k = AIM_MAX_STEP / m
-		mx, my = mx * k, my * k
-	end
-
-	if _G.MechaDbg then
-		_G.MechaDbg.tg = true
-		_G.MechaDbg.d = d
-		_G.MechaDbg.moved = m
-		_G.MechaDbg.dx = dx
-		_G.MechaDbg.dy = dy
-	end
+	-- 吸附速度滑杆：1 = 最快，100 = 最慢。gain 是「每秒能吃掉的比例」
+	local sp = math.clamp(CFG.smooth or 45, 1, 100)
+	local gain = 0.30 + (1 - (sp - 1) / 99) * 0.90
 
 	local part = CFG.aimHead and tg.head or tg.root
 	local useCam = (not HAS_MOUSE) or CFG.aimMobileCam
 
 	if useCam then
-		-- 手机：没有鼠标，只能转相机。游戏把相机遇成 Scriptable，
-		-- 我们每帧覆盖一次形成吸附；每帧最多转 10 度，避免甩飞。
+		-- 相机路径：目标世界坐标先低通，再按「度/秒」限速插值
+		-- → 匀速转过去，靠近时自然减速收口，不会每帧 10 度地一跳一跳
+		if camAimPos then
+			camAimPos = camAimPos:Lerp(part.Position, math.clamp(dt * 16, 0, 1))
+		else
+			camAimPos = part.Position
+		end
 		local camPos = CAM.CFrame.Position
-		local want = part.Position - camPos
-		if want.Magnitude > 0.5 then
+		local want = camAimPos - camPos
+		if want.Magnitude > 0.6 then
 			local cur = CAM.CFrame.LookVector
-			local dot = math.clamp(cur:Dot(want.Unit), -1, 1)
-			local ang = math.deg(math.acos(dot))
-			if ang > 0.8 then
-				local step = math.min(1, math.min(10 / math.max(ang, 0.01), alpha * 1.8))
-				local goal = CFrame.lookAt(camPos, part.Position)
-				CAM.CFrame = CAM.CFrame:Lerp(goal, step)
+			local ang = math.deg(math.acos(math.clamp(cur:Dot(want.Unit), -1, 1)))
+			if ang > CAM_DEADZONE_DEG then
+				local maxDeg = CAM_DEG_PER_SEC_MAX * gain * dt
+				local frac = math.clamp(maxDeg / math.max(ang, 1e-3), 0, 1)
+				local goal = CFrame.lookAt(camPos, camAimPos, Vector3.new(0, 1, 0))
+				CAM.CFrame = CAM.CFrame:Lerp(goal, frac)
 			end
 		end
 		if _G.MechaDbg then _G.MechaDbg.mode = "camera" end
 	else
-		pcall(function() mousemoverel(mx, my) end)
+		if smX then
+			local a = math.clamp(dt * 26, 0, 1)
+			smX = smX + (wp.X - smX) * a
+			smY = smY + (wp.Y - smY) * a
+		else
+			smX, smY = wp.X, wp.Y
+		end
+		local cx, cy = VIEW.X / 2, VIEW.Y / 2
+		local dx, dy = smX - cx, smY - cy
+		local d = math.sqrt(dx * dx + dy * dy)
+
+		if d > AIM_DEADZONE_PX then
+			-- 本帧允许走的像素：受最高速度限制，也永远不超过剩余误差
+			local px = math.min(AIM_PX_PER_SEC_MAX * gain * dt, d - AIM_DEADZONE_PX)
+			if px > 0 then
+				local ux, uy = dx / d, dy / d
+				resX = math.clamp(resX + ux * px, -AIM_RESIDUAL_MAX, AIM_RESIDUAL_MAX)
+				resY = math.clamp(resY + uy * px, -AIM_RESIDUAL_MAX, AIM_RESIDUAL_MAX)
+				local ix = math.floor(resX + 0.5)
+				local iy = math.floor(resY + 0.5)
+				if ix ~= 0 or iy ~= 0 then
+					resX = resX - ix
+					resY = resY - iy
+					pcall(function() mousemoverel(ix, iy) end)
+				end
+				if _G.MechaDbg then
+					_G.MechaDbg.tg = true
+					_G.MechaDbg.d = d
+					_G.MechaDbg.moved = px
+					_G.MechaDbg.dx = dx
+					_G.MechaDbg.dy = dy
+				end
+			end
+		end
+
 		if _G.MechaDbg then _G.MechaDbg.mode = "mouse" end
 		if CFG.autoFire and d < math.max(CFG.aimFov * 0.22, 14) then
 			pcall(function() mouse1click() end)
 		end
 	end
 end
-
 -- 相机优先级 +10：确保在游戏相机脚本之后执行，不然刚放开就被锁回去
 pcall(function()
 	RunService:BindToRenderStep("MechaMouseRelease", Enum.RenderPriority.Camera.Value + 10, function()
@@ -943,19 +989,22 @@ RunService.RenderStepped:Connect(function()
 	pcall(aimStep)
 end)
 
---==================== 灵动岛 ====================
-local ISL_W, ISL_H = 200, 44
-local PAN_W, PAN_H = 360, 596
+--==================== 灵动岛 v22b：右侧抽屉（用户选的 B 形态）====================
+-- 形态：默认只有屏幕右侧一个 28px 圆点（三条细线随状态变色/跳动），点一下从右侧滑出
+--       整块面板，面板贴在圆点左边，圆点自己就是把手；再点一次滑回去。
+--       圆点可以拖，但只改偏移量，面板永远跟着它。
+-- 视觉：纯深色 + 1px 细线 + 极细控件，没有发光层 / 渐变带 / 呼吸光晕（那是上一版"难看"的来源）。
+local DOT = 28
+local PAN_W_MAX, PAN_H_MAX = 322, 520
+local HEAD_H = 36
 
--- 手机视口小，面板高度不能写死，否则超出屏幕底部就够不到
-local function panelSize()
+local function rotPanelSize()
 	local vh = (VIEW and VIEW.Y) or 1080
 	local vw = (VIEW and VIEW.X) or 1920
-	local h = math.clamp(vh - 110, 280, PAN_H)
-	local w = math.clamp(vw - 40, 260, PAN_W)
-	return w, h
+	local w = math.clamp(vw * 0.78, 230, PAN_W_MAX)
+	local h = math.clamp(vh - 140, 240, PAN_H_MAX)
+	return math.floor(w), math.floor(h)
 end
-local R_COLLAPSE, R_OPEN = 22, 18
 
 local uiGui = new("ScreenGui", {
 	Name = "MechaUI", ResetOnSpawn = false, IgnoreGuiInset = true,
@@ -965,150 +1014,116 @@ local uiGui = new("ScreenGui", {
 -- 手机屏幕小，整套 UI 按比例缩小（电脑 100%，手机 55%）
 local uiScaleObj = new("UIScale", { Scale = CFG.uiScale }, uiGui)
 
-local island = new("Frame", {
-	Name = "Island", Size = UDim2.fromOffset(ISL_W, ISL_H),
-	Position = UDim2.fromOffset(56, 108),
-	BackgroundColor3 = UI_BG, BackgroundTransparency = 0.08,
-	BorderSizePixel = 0, ClipsDescendants = true,
+--==================== 抽屉面板（默认藏在屏幕右侧之外）====================
+local panel = new("Frame", {
+	Name = "MechaDrawer", Size = UDim2.fromOffset(PAN_W_MAX, PAN_H_MAX),
+	AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, PAN_W_MAX + 80, 0.5, 0),
+	BackgroundColor3 = Color3.fromRGB(13, 14, 19), BackgroundTransparency = 0.05,
+	BorderSizePixel = 0, ClipsDescendants = true, Visible = false, ZIndex = 4,
 }, uiGui)
-local islCorner = corner(island, R_COLLAPSE)
-local islStroke = stroke(island, Color3.fromRGB(64, 72, 92), 1, 0.15)
+local panCorner = corner(panel, 14)
+local panStroke = stroke(panel, Color3.fromRGB(118, 126, 148), 1, 0.5)
 
---==================== 氛围灯：island 外三层光晕 ====================
-local glows = {}
+-- 面板头部：标题 + 目标数 + 一条 1px 分割线
+local headTitle = new("TextLabel", {
+	Text = "机械脚本", Font = Enum.Font.GothamBold, TextSize = 11.5,
+	TextColor3 = Color3.fromRGB(206, 212, 228), BackgroundTransparency = 1,
+	Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -110, 0, HEAD_H - 6),
+	TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 6,
+}, panel)
+local statTxt = new("TextLabel", {
+	Text = "", Font = Enum.Font.GothamMedium, TextSize = 10,
+	TextColor3 = TXT_DIM, BackgroundTransparency = 1,
+	AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -14, 0, 0),
+	Size = UDim2.fromOffset(96, HEAD_H - 6), TextXAlignment = Enum.TextXAlignment.Right, ZIndex = 6,
+}, panel)
+local headLine = new("Frame", {
+	Size = UDim2.new(1, -28, 0, 1), Position = UDim2.fromOffset(14, HEAD_H - 6),
+	BackgroundColor3 = Color3.fromRGB(118, 126, 148), BackgroundTransparency = 0.8,
+	BorderSizePixel = 0, ZIndex = 6,
+}, panel)
+
+--==================== 默认态：右侧 28px 圆点（把手）====================
+local island = new("Frame", {
+	Name = "IslandDot", Size = UDim2.fromOffset(DOT, DOT),
+	AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0),
+	BackgroundColor3 = Color3.fromRGB(13, 14, 19), BackgroundTransparency = 0.12,
+	BorderSizePixel = 0, ClipsDescendants = true, ZIndex = 8,
+}, uiGui)
+local islCorner = corner(island, DOT / 2)
+local islStroke = stroke(island, Color3.fromRGB(118, 126, 148), 1, 0.55)
+
+-- 三条细线 = 状态（自瞄中就跳，展开是青色，待机是冷蓝）
+local indWrap = new("Frame", {
+	Size = UDim2.fromOffset(14, 12), Position = UDim2.fromOffset(7, 8),
+	BackgroundTransparency = 1, ZIndex = 9,
+}, island)
+local indBars = {}
 for i = 1, 3 do
-	local g = new("Frame", {
-		BackgroundColor3 = Color3.fromRGB(110, 150, 255),
-		BackgroundTransparency = 0.92 + i * 0.018,
-		BorderSizePixel = 0, ZIndex = 0,
-	}, uiGui)
-	corner(g, 26 + i * 7)
-	glows[i] = g
+	indBars[i] = new("Frame", {
+		Size = UDim2.fromOffset(2, 4), Position = UDim2.fromOffset((i - 1) * 4.5, 8),
+		BackgroundColor3 = ACCENT, BorderSizePixel = 0,
+	}, indWrap)
+	corner(indBars[i], 1)
 end
 
-local GLOW_COL = {
-	Color3.fromRGB(255, 86, 86),    -- 自瞄中
-	Color3.fromRGB(78, 216, 200),   -- 面板展开
-	Color3.fromRGB(110, 150, 255),  -- 待机
-}
-local glowPhase = 0
-
+local indPhase = 0
 RunService.RenderStepped:Connect(function()
 	if not alive() then return end
-	local mode
-	if uiHidden then
-		mode = nil
-	elseif _G.MechaAim then
-		mode = 1
-	elseif uiOpened then
-		mode = 2
-	else
-		mode = 3
-	end
-	glowPhase = glowPhase + 0.012
-	local breathe = (math.sin(glowPhase) * 0.5 + 0.5) * 0.05
-	for i, g in ipairs(glows) do
-		if not mode then
-			g.Visible = false
+	indPhase = indPhase + 0.13
+	local aiming = _G.MechaAim and CFG.enabled and not uiOpened
+	local opening = uiOpened
+	for i, b in ipairs(indBars) do
+		local hh = 4
+		if aiming then
+			hh = 4 + (math.sin(indPhase + i * 0.9) * 0.5 + 0.5) * 7
+		elseif opening then
+			hh = 3 + i
+		end
+		b.Size = UDim2.fromOffset(2, hh)
+		b.Position = UDim2.fromOffset((i - 1) * 4.5, 12 - hh)
+		if aiming then
+			b.BackgroundColor3 = Color3.fromRGB(255, 92, 92)
+		elseif opening then
+			b.BackgroundColor3 = Color3.fromRGB(84, 214, 190)
 		else
-			g.Visible = true
-			local pad = i * 7
-			g.Position = UDim2.new(
-				island.Position.X.Scale, island.Position.X.Offset - pad,
-				island.Position.Y.Scale, island.Position.Y.Offset - pad)
-			g.Size = UDim2.new(
-				island.Size.X.Scale, island.Size.X.Offset + pad * 2,
-				island.Size.Y.Scale, island.Size.Y.Offset + pad * 2)
-			g.BackgroundColor3 = GLOW_COL[mode]
-			g.BackgroundTransparency = 0.90 + i * 0.02 - breathe
+			b.BackgroundColor3 = ACCENT
 		end
 	end
 end)
 
--- 顶部辉光：一道冷色渐隐带，像玻璃反光
-local glowBand = new("Frame", {
-	Size = UDim2.new(1, 0, 0, 52), BackgroundColor3 = Color3.fromRGB(96, 140, 235),
-	BackgroundTransparency = 0.93, BorderSizePixel = 0, ZIndex = 0,
-}, island)
-local glowGrad = new("UIGradient", {
-	Rotation = 90,
-	Transparency = NumberSequence.new({
-		NumberSequenceKeypoint.new(0, 0.35),
-		NumberSequenceKeypoint.new(1, 1),
-	}),
-}, glowBand)
-
--- 顶部渐变高光（三层递减）
-for i = 1, 3 do
-	new("Frame", {
-		Size = UDim2.new(1, 0, 0, 1), Position = UDim2.fromOffset(0, i - 1),
-		BackgroundColor3 = Color3.fromRGB(255, 255, 255),
-		BackgroundTransparency = 0.80 + i * 0.05, BorderSizePixel = 0,
-	}, island)
-end
--- 底部暗边
-new("Frame", {
-	Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 1, -1),
-	BackgroundColor3 = Color3.fromRGB(0, 0, 0), BackgroundTransparency = 0.6, BorderSizePixel = 0,
-}, island)
-
--- 状态点
-local dotWrap = new("Frame", {
-	Size = UDim2.fromOffset(24, 24), Position = UDim2.fromOffset(13, 12), BackgroundTransparency = 1,
-}, island)
-local dotGlow = new("Frame", {
-	Size = UDim2.fromOffset(24, 24), BackgroundColor3 = Color3.fromRGB(64, 226, 138),
-	BackgroundTransparency = 0.84, BorderSizePixel = 0,
-}, dotWrap)
-corner(dotGlow, 12)
-local dot = new("Frame", {
-	Size = UDim2.fromOffset(9, 9), Position = UDim2.fromOffset(7.5, 7.5),
-	BackgroundColor3 = Color3.fromRGB(64, 226, 138), BorderSizePixel = 0,
-}, dotWrap)
-corner(dot, 4)
-
-local ttl = new("TextLabel", {
-	Text = "机械脚本", Font = Enum.Font.GothamBlack, TextSize = 16,
-	TextColor3 = TXT, BackgroundTransparency = 1,
-	Position = UDim2.fromOffset(46, 0), Size = UDim2.new(1, -108, 0, ISL_H),
-	TextXAlignment = Enum.TextXAlignment.Left,
-}, island)
-new("UIStroke", { Color = Color3.fromRGB(0, 0, 0), Thickness = 0, Transparency = 1 }, ttl)
-
--- 右下角细节：三杠
-local chev = new("Frame", {
-	Size = UDim2.fromOffset(15, 12), Position = UDim2.new(1, -30, 0.5, -6), BackgroundTransparency = 1,
-}, island)
-for i = 1, 3 do
-	new("Frame", {
-		Size = UDim2.new(1, 0, 0, 1.5), Position = UDim2.fromOffset(0, (i - 1) * 4.6),
-		BackgroundColor3 = Color3.fromRGB(140, 148, 168), BackgroundTransparency = 0.2, BorderSizePixel = 0,
-	}, chev)
+-- 面板位置永远由圆点算出来：右边缘贴住圆点左边 6px；关的时候整块推到屏幕右侧之外
+local function drawerPos(open)
+	local ip = island.Position
+	local w = panel.Size.X.Offset
+	if open then
+		return UDim2.new(ip.X.Scale, ip.X.Offset - DOT - 6, ip.Y.Scale, ip.Y.Offset)
+	end
+	return UDim2.new(ip.X.Scale, ip.X.Offset + w + 60, ip.Y.Scale, ip.Y.Offset)
 end
 
--- 小号状态文字（展开后显示目标数）
-local statTxt = new("TextLabel", {
-	Text = "", Font = Enum.Font.GothamMedium, TextSize = 11,
-	TextColor3 = TXT_DIM, BackgroundTransparency = 1,
-	Position = UDim2.new(1, -86, 0, 0), Size = UDim2.new(0, 52, 0, ISL_H),
-	TextXAlignment = Enum.TextXAlignment.Right, Visible = false,
-}, island)
-
---==================== 拖拽热区（只此一条）====================
--- 覆盖整条标题；点击=开合，拖动=移动。其余区域完全不响应拖拽。
+--==================== 拖拽 + 点击（圆点既是把手也是按钮）====================
 local dragZone = new("TextButton", {
 	Text = "", BackgroundTransparency = 1, AutoButtonColor = false,
-	Size = UDim2.new(1, 0, 0, ISL_H), Position = UDim2.fromOffset(0, 0), ZIndex = 5,
+	Size = UDim2.fromScale(1, 1), Position = UDim2.fromOffset(0, 0), ZIndex = 10,
 }, island)
 
 local drag = false
 local startMouse, startPos
 local movedThisPress = 0
 
+local function clampDot(xOff, yOff)
+	local vp = CAM.ViewportSize
+	local vw, vh = vp.X, vp.Y
+	-- 圆心 AnchorPoint(1,0.5)：X 偏移范围 [-（vw-DOT）, -2]；Y 以 0.5 为基准
+	xOff = math.clamp(xOff, -(vw - DOT - 4), -4)
+	yOff = math.clamp(yOff, -(vh / 2 - DOT), (vh / 2 - DOT))
+	return xOff, yOff
+end
+
 dragZone.InputBegan:Connect(function(i)
 	if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-		-- 游戏内鼠标被锁定（LockCenter）时，InputChanged 会持续给出异常位移，
-		-- 导致"点一下就跟着鼠标跑"。锁定时直接不允许拖动，只允许点击开合。
+		-- 游戏内鼠标被锁定（LockCenter）时 InputChanged 会给异常位移，锁定时只允许点击
 		local free = true
 		pcall(function() free = (UIS.MouseBehavior == Enum.MouseBehavior.Default) end)
 		if not free then return end
@@ -1125,14 +1140,13 @@ UIS.InputChanged:Connect(function(i)
 		local d = i.Position - startMouse
 		movedThisPress = math.max(movedThisPress, math.abs(d.X) + math.abs(d.Y))
 		if movedThisPress > 4 then
-			island.Position = UDim2.new(
-				startPos.X.Scale, startPos.X.Offset + d.X,
-				startPos.Y.Scale, startPos.Y.Offset + d.Y)
+			local xo, yo = clampDot(startPos.X.Offset + d.X, startPos.Y.Offset + d.Y)
+			island.Position = UDim2.new(startPos.X.Scale, xo, startPos.Y.Scale, yo)
+			if uiOpened then panel.Position = drawerPos(true) end
 		end
 	end
 end)
 
--- 双保险：UIS 层复位，避免 InputEnded 丢失导致"粘鼠标"
 UIS.InputEnded:Connect(function(i)
 	if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
 		drag = false
@@ -1151,8 +1165,7 @@ dragZone.MouseButton1Click:Connect(function()
 	movedThisPress = 0
 end)
 
--- 根治"粘鼠标"：每 50ms 检查左键是否还按着，松开立即复位。
--- 这样即使 InputEnded 被 GUI/锁定态吞掉，也不可能一直跟着鼠标。
+-- 根治"粘鼠标"：每 50ms 检查左键是否还按着，松开立即复位
 task.spawn(function()
 	while island.Parent and alive() do
 		if drag then
@@ -1172,7 +1185,7 @@ local dangerFrame = new("Frame", {
 	BorderSizePixel = 0, Visible = false, ZIndex = 1,
 }, uiGui)
 local dangerStroke = new("UIStroke", {
-	Thickness = 8, Color = Color3.fromRGB(255, 40, 40), Transparency = 1,
+	Thickness = 6, Color = Color3.fromRGB(255, 40, 40), Transparency = 1,
 }, dangerFrame)
 
 local dangerPhase = 0
@@ -1190,9 +1203,9 @@ local function updateDanger()
 	dangerPhase = dangerPhase + 0.16
 	local closeness = 1 - (near / CFG.dangerDist)          -- 0(远) ~ 1(贴脸)
 	local pulse = (math.sin(dangerPhase) * 0.5 + 0.5)       -- 0~1 呼吸
-	local alpha = math.clamp(0.25 + closeness * 0.55 + pulse * 0.2, 0, 1)
+	local alpha = math.clamp(0.18 + closeness * 0.5 + pulse * 0.16, 0, 1)
 	dangerStroke.Transparency = 1 - alpha
-	dangerStroke.Thickness = 6 + closeness * 8
+	dangerStroke.Thickness = 4 + closeness * 8
 end
 
 RunService.RenderStepped:Connect(function()
@@ -1202,75 +1215,71 @@ end)
 
 --==================== 内容区 ====================
 local body = new("ScrollingFrame", {
-	Position = UDim2.fromOffset(0, ISL_H), Size = UDim2.new(1, 0, 1, -ISL_H - 8),
+	Position = UDim2.fromOffset(0, HEAD_H + 2), Size = UDim2.new(1, 0, 1, -HEAD_H - 8),
 	BackgroundTransparency = 1, BorderSizePixel = 0,
-	ScrollBarThickness = 3, ScrollBarImageColor3 = Color3.fromRGB(96, 106, 132),
-	ScrollBarImageTransparency = 0.4,
+	ScrollBarThickness = 2, ScrollBarImageColor3 = Color3.fromRGB(110, 118, 138),
+	ScrollBarImageTransparency = 0.5,
 	CanvasSize = UDim2.new(0, 0, 0, 0),
 	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	ScrollingDirection = Enum.ScrollingDirection.Y,
 	Visible = false, ZIndex = 2,
-}, island)
+}, panel)
 new("UIPadding", {
-	PaddingLeft = UDim.new(0, 11), PaddingRight = UDim.new(0, 11),
-	PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 14),
+	PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12),
+	PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 12),
 }, body)
-new("UIListLayout", { Padding = UDim.new(0, 9), SortOrder = Enum.SortOrder.LayoutOrder }, body)
+new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, body)
 
 local order = 0
 
---==================== 折叠组 ====================
+--==================== 折叠组（线条风：标题 + 一条 1px 线，没有卡片底）====================
 local function makeGroup(title)
 	order = order + 1
 	local accent = GROUP_COL[title] or ACCENT
 	local g = new("Frame", {
 		Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
-		BackgroundColor3 = CARD_BG, BackgroundTransparency = 0.12,
-		BorderSizePixel = 0, LayoutOrder = order,
+		BackgroundTransparency = 1, LayoutOrder = order,
 	}, body)
-	corner(g, 16)
-	stroke(g, Color3.fromRGB(56, 64, 84), 1, 0.62)
-	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, g)
-	new("UIPadding", {
-		PaddingTop = UDim.new(0, 7), PaddingBottom = UDim.new(0, 7),
-		PaddingLeft = UDim.new(0, 9), PaddingRight = UDim.new(0, 9),
-	}, g)
+	new("UIListLayout", { Padding = UDim.new(0, 0), SortOrder = Enum.SortOrder.LayoutOrder }, g)
 
 	local hdr = new("TextButton", {
 		Text = "", BackgroundTransparency = 1, AutoButtonColor = false,
-		Size = UDim2.new(1, 0, 0, 24), LayoutOrder = 1,
+		Size = UDim2.new(1, 0, 0, 26), LayoutOrder = 1,
 	}, g)
-	-- 左侧色条
 	new("Frame", {
-		Size = UDim2.fromOffset(3, 13), Position = UDim2.fromOffset(0, 6),
+		Size = UDim2.fromOffset(2, 11), Position = UDim2.fromOffset(0, 8),
 		BackgroundColor3 = accent, BorderSizePixel = 0,
 	}, hdr)
-	corner(hdr:FindFirstChildOfClass("Frame"), 2)
-	local lab = new("TextLabel", {
-		Text = title, Font = Enum.Font.GothamBold, TextSize = 12,
-		TextColor3 = Color3.fromRGB(196, 204, 220), BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -50, 1, 0),
+	new("TextLabel", {
+		Text = title, Font = Enum.Font.GothamBold, TextSize = 10.5,
+		TextColor3 = Color3.fromRGB(150, 158, 176), BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -40, 1, 0),
 		TextXAlignment = Enum.TextXAlignment.Left,
 	}, hdr)
-	local arrow = new("TextLabel", {
-		Text = "▾", Font = Enum.Font.GothamBold, TextSize = 12,
-		TextColor3 = TXT_DIM, BackgroundTransparency = 1,
-		Position = UDim2.new(1, -18, 0, 0), Size = UDim2.fromOffset(18, 24),
-		Rotation = -90,
+	local sign = new("TextLabel", {
+		Text = "+", Font = Enum.Font.GothamBold, TextSize = 14,
+		TextColor3 = Color3.fromRGB(120, 128, 148), BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -2, 0, 0),
+		Size = UDim2.fromOffset(16, 26), TextXAlignment = Enum.TextXAlignment.Right,
 	}, hdr)
+	new("Frame", {
+		Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = Color3.fromRGB(118, 126, 148),
+		BackgroundTransparency = 0.86, BorderSizePixel = 0, LayoutOrder = 2,
+	}, g)
 
 	local inner = new("Frame", {
 		Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
-		BackgroundTransparency = 1, LayoutOrder = 2, Visible = false,
+		BackgroundTransparency = 1, LayoutOrder = 3, Visible = false,
 	}, g)
-	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, inner)
+	new("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, inner)
+	new("UIPadding", { PaddingTop = UDim.new(0, 5), PaddingBottom = UDim.new(0, 9) }, inner)
 
 	local expanded = false
 	local function setExpanded(v)
 		expanded = v
 		inner.Visible = v
-		Tween:Create(arrow, TweenInfo.new(0.22, Enum.EasingStyle.Quad), {
-			Rotation = v and 0 or -90,
-		}):Play()
+		sign.Text = v and "−" or "+"
+		sign.TextColor3 = v and accent or Color3.fromRGB(120, 128, 148)
 	end
 	hdr.MouseButton1Click:Connect(function() setExpanded(not expanded) end)
 
@@ -1281,40 +1290,41 @@ local function makeGroup(title)
 	}
 end
 
---==================== 控件 ====================
+--==================== 控件（极细）====================
 local function makeToggle(parent, text, default, cb)
 	local row = new("Frame", {
-		Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = ROW_BG,
-		BackgroundTransparency = 0.35, BorderSizePixel = 0,
+		Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1,
 	}, parent)
-	corner(row, 8)
-	new("TextLabel", {
-		Text = text, Font = Enum.Font.GothamMedium, TextSize = 12,
-		TextColor3 = TXT, BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -58, 1, 0),
-		TextXAlignment = Enum.TextXAlignment.Left,
+	local lab = new("TextLabel", {
+		Text = text, Font = Enum.Font.Gotham, TextSize = 11.5,
+		TextColor3 = Color3.fromRGB(212, 218, 230), BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, -42, 1, 0),
+		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
 	}, row)
 	local trk = new("TextButton", {
-		Text = "", BackgroundColor3 = Color3.fromRGB(46, 51, 66), AutoButtonColor = false,
-		BorderSizePixel = 0, Size = UDim2.fromOffset(38, 20),
-		Position = UDim2.new(1, -46, 0.5, 0), AnchorPoint = Vector2.new(0, 0.5),
+		Text = "", AutoButtonColor = false, BorderSizePixel = 0,
+		BackgroundColor3 = Color3.fromRGB(46, 50, 62),
+		Size = UDim2.fromOffset(30, 14), AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, 0, 0.5, 0),
 	}, row)
-	corner(trk, 10)
+	corner(trk, 7)
 	local knob = new("Frame", {
-		BackgroundColor3 = Color3.fromRGB(245, 247, 252), BorderSizePixel = 0,
-		Size = UDim2.fromOffset(16, 16), Position = UDim2.fromOffset(2, 2),
+		BackgroundColor3 = Color3.fromRGB(148, 156, 174), BorderSizePixel = 0,
+		Size = UDim2.fromOffset(10, 10), Position = UDim2.fromOffset(2, 2),
 	}, trk)
-	corner(knob, 8)
+	corner(knob, 5)
 
 	local state = default and true or false
 	local function render(anim)
-		local info = TweenInfo.new(anim and 0.16 or 0)
+		local info = TweenInfo.new(anim and 0.14 or 0)
 		Tween:Create(trk, info, {
-			BackgroundColor3 = state and ACCENT or Color3.fromRGB(46, 51, 66),
+			BackgroundColor3 = state and ACCENT or Color3.fromRGB(46, 50, 62),
 		}):Play()
 		Tween:Create(knob, info, {
-			Position = state and UDim2.fromOffset(20, 2) or UDim2.fromOffset(2, 2),
+			Position = state and UDim2.fromOffset(18, 2) or UDim2.fromOffset(2, 2),
+			BackgroundColor3 = state and Color3.fromRGB(16, 18, 26) or Color3.fromRGB(148, 156, 174),
 		}):Play()
+		lab.TextColor3 = state and Color3.fromRGB(232, 236, 245) or Color3.fromRGB(146, 153, 170)
 	end
 	render(false)
 	trk.MouseButton1Click:Connect(function()
@@ -1327,37 +1337,35 @@ end
 
 local function makeSlider(parent, text, min, max, default, unit, cb)
 	local row = new("Frame", {
-		Size = UDim2.new(1, 0, 0, 42), BackgroundColor3 = ROW_BG,
-		BackgroundTransparency = 0.35, BorderSizePixel = 0,
+		Size = UDim2.new(1, 0, 0, 36), BackgroundTransparency = 1,
 	}, parent)
-	corner(row, 8)
 	new("TextLabel", {
-		Text = text, Font = Enum.Font.GothamMedium, TextSize = 12,
-		TextColor3 = TXT, BackgroundTransparency = 1,
-		Position = UDim2.fromOffset(10, 4), Size = UDim2.new(1, -96, 0, 14),
+		Text = text, Font = Enum.Font.Gotham, TextSize = 11,
+		TextColor3 = Color3.fromRGB(190, 197, 212), BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(0, 6), Size = UDim2.new(1, -80, 0, 14),
 		TextXAlignment = Enum.TextXAlignment.Left,
 	}, row)
 	local val = new("TextLabel", {
-		Text = "", Font = Enum.Font.GothamBold, TextSize = 12,
+		Text = "", Font = Enum.Font.GothamMedium, TextSize = 10.5,
 		TextColor3 = ACCENT, BackgroundTransparency = 1,
-		Position = UDim2.new(1, -10, 0, 4), Size = UDim2.new(0, 78, 0, 14),
+		Position = UDim2.new(1, 0, 0, 6), Size = UDim2.new(0, 76, 0, 14),
 		TextXAlignment = Enum.TextXAlignment.Right, AnchorPoint = Vector2.new(1, 0),
 	}, row)
 	local bar = new("Frame", {
-		BackgroundColor3 = Color3.fromRGB(46, 51, 66), BorderSizePixel = 0,
-		Size = UDim2.new(1, -22, 0, 4), Position = UDim2.new(0, 11, 1, -13),
+		BackgroundColor3 = Color3.fromRGB(48, 52, 64), BorderSizePixel = 0,
+		Size = UDim2.new(1, 0, 0, 2), Position = UDim2.new(0, 0, 1, -10),
 	}, row)
-	corner(bar, 2)
+	corner(bar, 1)
 	local fill = new("Frame", {
 		BackgroundColor3 = ACCENT, BorderSizePixel = 0, Size = UDim2.new(0, 0, 1, 0),
 	}, bar)
-	corner(fill, 2)
+	corner(fill, 1)
 	local knob = new("Frame", {
-		BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0,
-		Size = UDim2.fromOffset(9, 9), AnchorPoint = Vector2.new(0.5, 0.5),
+		BackgroundColor3 = Color3.fromRGB(238, 242, 250), BorderSizePixel = 0,
+		Size = UDim2.fromOffset(8, 8), AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.new(0, 0, 0.5, 0),
 	}, bar)
-	corner(knob, 5)
+	corner(knob, 4)
 
 	local v = default
 	local function render()
@@ -1378,7 +1386,7 @@ local function makeSlider(parent, text, min, max, default, unit, cb)
 	local function beginDrag(x)
 		dragging = true
 		pcall(function() body.ScrollingEnabled = false end)
-		-- 兜底：1 秒后无条件恢复滚动。否则松手事件一丢，整个列表就再也滑不动了
+		-- 兜底：1 秒后无条件恢复，否则松手事件一丢整个列表就再也滑不动
 		task.delay(1, function()
 			if dragging then dragging = false end
 			pcall(function() body.ScrollingEnabled = true end)
@@ -1395,10 +1403,10 @@ local function makeSlider(parent, text, min, max, default, unit, cb)
 			beginDrag(i.Position.X)
 		end
 	end)
-	-- 加大判定区：点在滑块条上下几像素也能开始拖
+	-- 加大判定区：点在滑块条上下 12px 也能开始拖
 	row.InputBegan:Connect(function(i)
 		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-			if i.Position.Y >= (bar.AbsolutePosition.Y - 10) then
+			if i.Position.Y >= (bar.AbsolutePosition.Y - 12) then
 				beginDrag(i.Position.X)
 			end
 		end
@@ -1417,14 +1425,13 @@ local function makeSlider(parent, text, min, max, default, unit, cb)
 	return { set = function(x) v = x; render() end }
 end
 
---==================== 组装各组 ====================
--- 通用信息栏：给定一个列表，渲染成"名字  距离  血量"的行
+--==================== 名单行（杀手 / 警长）====================
 local function makeRoster(parent)
 	local box = new("Frame", {
 		Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
 		BackgroundTransparency = 1,
 	}, parent)
-	new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, box)
+	new("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, box)
 	return { box = box, rows = {} }
 end
 
@@ -1433,26 +1440,23 @@ local function fillRoster(r, list, emptyText)
 		local row = r.rows[i]
 		if not row then
 			row = new("Frame", {
-				Size = UDim2.new(1, 0, 0, 24), BackgroundColor3 = Color3.fromRGB(34, 36, 46),
-				BackgroundTransparency = 0.35, BorderSizePixel = 0, LayoutOrder = i,
+				Size = UDim2.new(1, 0, 0, 22), BackgroundTransparency = 1, LayoutOrder = i,
 			}, r.box)
-			corner(row, 7)
-			local bar = new("Frame", {
-				Size = UDim2.fromOffset(2, 12), Position = UDim2.fromOffset(0, 6),
+			new("Frame", {
+				Name = "bar", Size = UDim2.fromOffset(2, 10), Position = UDim2.fromOffset(0, 6),
 				BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0,
 			}, row)
-			corner(bar, 2)
 			new("TextLabel", {
-				Name = "nm", Text = "", Font = Enum.Font.GothamMedium, TextSize = 12,
-				TextColor3 = Color3.fromRGB(232, 235, 242), BackgroundTransparency = 1,
-				Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -110, 1, 0),
-				TextXAlignment = Enum.TextXAlignment.Left,
+				Name = "nm", Text = "", Font = Enum.Font.Gotham, TextSize = 11,
+				TextColor3 = Color3.fromRGB(226, 231, 242), BackgroundTransparency = 1,
+				Position = UDim2.fromOffset(9, 0), Size = UDim2.new(1, -96, 1, 0),
+				TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
 			}, row)
 			new("TextLabel", {
-				Name = "dd", Text = "", Font = Enum.Font.GothamBold, TextSize = 11,
-				TextColor3 = Color3.fromRGB(200, 205, 218), BackgroundTransparency = 1,
-				Position = UDim2.new(1, -96, 0, 0), Size = UDim2.new(0, 88, 1, 0),
-				TextXAlignment = Enum.TextXAlignment.Right,
+				Name = "dd", Text = "", Font = Enum.Font.GothamMedium, TextSize = 10.5,
+				TextColor3 = Color3.fromRGB(176, 183, 200), BackgroundTransparency = 1,
+				Position = UDim2.new(1, 0, 0, 0), Size = UDim2.new(0, 84, 1, 0),
+				TextXAlignment = Enum.TextXAlignment.Right, AnchorPoint = Vector2.new(1, 0),
 			}, row)
 			r.rows[i] = row
 		end
@@ -1462,18 +1466,19 @@ local function fillRoster(r, list, emptyText)
 			row.nm.Text = h.name .. (h.onScreen and "" or "  ◦")
 			row.nm.TextColor3 = styleOf(h.role).col
 			row.dd.Text = string.format("%dm  %d", math.floor(h.dist), math.floor(h.hp))
-			local bar = row:FindFirstChildOfClass("Frame")
-			if bar then bar.BackgroundColor3 = styleOf(h.role).col end
+			row.bar.BackgroundColor3 = styleOf(h.role).col
 		else
 			row.Visible = (i == 1)
 			row.nm.Text = emptyText
-			row.nm.TextColor3 = Color3.fromRGB(150, 155, 168)
+			row.nm.TextColor3 = Color3.fromRGB(140, 146, 160)
 			row.dd.Text = "—"
+			row.bar.BackgroundColor3 = Color3.fromRGB(90, 96, 110)
 		end
 	end
 end
 
-local gEsp   = makeGroup("透视")
+--==================== 组装各组 ====================
+local gEsp = makeGroup("透视")
 makeToggle(gEsp.inner, "透视总开关", true, function(v) CFG.enabled = v end)
 makeToggle(gEsp.inner, "方框", true, function(v) CFG.box = v end)
 makeToggle(gEsp.inner, "名字 + 距离", true, function(v) CFG.name = v end)
@@ -1482,18 +1487,23 @@ makeToggle(gEsp.inner, "手持武器", true, function(v) CFG.weapon = v end)
 makeToggle(gEsp.inner, "连线", true, function(v) CFG.line = v end)
 makeToggle(gEsp.inner, "墙体检测（墙后变暗+标注）", true, function(v) CFG.wallCheck = v end)
 makeToggle(gEsp.inner, "只显示可见（墙后隐藏）", false, function(v) CFG.hideOccluded = v end)
+makeToggle(gEsp.inner, "只看杀手/警长/医疗", false, function(v) CFG.onlyImportant = v end)
+makeToggle(gEsp.inner, "显示人机", false, function(v) CFG.showBots = v end)
 makeSlider(gEsp.inner, "最大显示距离", 50, 2000, 800, "m", function(v) CFG.fovDist = v end)
+makeSlider(gEsp.inner, "名字字号", 6, 18, CFG.nameSize, "", function(v) CFG.nameSize = v end)
+makeSlider(gEsp.inner, "界面大小 %", 40, 140, math.floor(UI_SCALE_DEFAULT * 100), "%", function(v)
+	CFG.uiScale = v / 100
+	pcall(function() uiScaleObj.Scale = CFG.uiScale end)
+end)
 
 local gCop = makeGroup("自瞄")
--- 状态条：直接告诉你自瞄现在是什么模式、有没有目标
 local aimStatusBar = new("Frame", {
-	Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = Color3.fromRGB(20, 24, 34),
-	BackgroundTransparency = 0.2, BorderSizePixel = 0,
+	Size = UDim2.new(1, 0, 0, 24), BackgroundColor3 = Color3.fromRGB(22, 25, 34),
+	BackgroundTransparency = 0.35, BorderSizePixel = 0,
 }, gCop.inner)
-corner(aimStatusBar, 9)
-stroke(aimStatusBar, Color3.fromRGB(60, 80, 120), 1, 0.5)
+corner(aimStatusBar, 6)
 local aimStatusText = new("TextLabel", {
-	Text = "…", Font = Enum.Font.GothamMedium, TextSize = 11.5,
+	Text = "…", Font = Enum.Font.Gotham, TextSize = 10.5,
 	TextColor3 = Color3.fromRGB(150, 190, 255), BackgroundTransparency = 1,
 	Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center,
 }, aimStatusBar)
@@ -1524,13 +1534,11 @@ makeToggle(gCop.inner, "显示吸附范围圈", true, function(v) CFG.showFovRin
 makeToggle(gCop.inner, "相机吸附（手机用这个）", IS_MOBILE or not HAS_MOUSE, function(v) CFG.aimMobileCam = v end)
 makeToggle(gCop.inner, "隔墙也吸（不建议）", false, function(v) CFG.aimWall = v end)
 makeSlider(gCop.inner, "吸附速度（越大越慢）", 1, 100, 45, "", function(v) CFG.smooth = v end)
-makeSlider(gCop.inner, "吸附范围", 20, 600, 180, "px", function(v) CFG.aimFov = v end)
+makeSlider(gCop.inner, "吸附范围", 20, 600, 320, "px", function(v) CFG.aimFov = v end)
 
---==================== 警长栏（独立）====================
 local gSheriff = makeGroup("警长")
 local sheriffRoster = makeRoster(gSheriff.inner)
 
---==================== 杀手栏 ====================
 local gKill = makeGroup("杀手")
 local hunterRoster = makeRoster(gKill.inner)
 
@@ -1539,13 +1547,14 @@ local function refreshHunters()
 	pcall(fillRoster, sheriffRoster, sheriffList, "场上暂无警长/警察")
 end
 
-local gView = gEsp
--- 「显示」组已并回「透视」，下面这些项直接挂在透视里
-makeToggle(gEsp.inner, "只看杀手/警长/医疗", false, function(v) CFG.onlyImportant = v end)
-makeToggle(gEsp.inner, "显示人机", false, function(v) CFG.showBots = v end)
-makeToggle(gEsp.inner, "标记地上的掉落枪", true, function(v) CFG.showGuns = v end)
-makeToggle(gEsp.inner, "捡枪提醒（谁捡了枪）", true, function(v) CFG.gunAlert = v end)
-makeSlider(gEsp.inner, "捡枪标记持续", 5, 90, 30, "s", function(v) CFG.gunMarkSec = v end)
+local gGun = makeGroup("掉枪")
+makeToggle(gGun.inner, "标记地上的掉落枪", true, function(v) CFG.showGuns = v end)
+makeToggle(gGun.inner, "捡枪提醒", true, function(v) CFG.gunAlert = v end)
+-- 默认只报「平民捡走警长/警察的枪」；关掉这个开关才报所有捡枪
+makeToggle(gGun.inner, "只看关键（平民捡警长枪）", true, function(v)
+	CFG.gunAlertMode = v and "important" or "all"
+end)
+makeSlider(gGun.inner, "捡枪标记持续", 5, 90, 30, "s", function(v) CFG.gunMarkSec = v end)
 
 local gFun = makeGroup("趣味")
 makeToggle(gFun.inner, "开面板自动放鼠标", true, function(v) CFG.autoUnlockOnOpen = v end)
@@ -1561,86 +1570,55 @@ makeToggle(gFun.inner, "右下角雷达", true, function(v) CFG.radar = v end)
 makeToggle(gFun.inner, "杀手靠近屏幕泛红", true, function(v) CFG.dangerWarn = v end)
 makeSlider(gFun.inner, "危险判定距离", 10, 80, 30, "m", function(v) CFG.dangerDist = v end)
 makeToggle(gFun.inner, "彩虹连线", false, function(v) CFG.rainbowLine = v end)
-makeSlider(gEsp.inner, "名字字号", 6, 18, CFG.nameSize, "", function(v) CFG.nameSize = v end)
-makeSlider(gEsp.inner, "界面大小 %", 40, 140, math.floor(UI_SCALE_DEFAULT * 100), "%", function(v)
-	CFG.uiScale = v / 100
-	pcall(function() uiScaleObj.Scale = CFG.uiScale end)
-end)
 
--- 底部提示
 order = order + 1
 new("TextLabel", {
-	Text = "拖动：先按 M 释放鼠标，再拖标题栏。游戏中鼠标锁定，点一下=开合。",
-	Font = Enum.Font.GothamMedium, TextSize = 10,
-	TextColor3 = Color3.fromRGB(92, 100, 118), BackgroundTransparency = 1,
-	Size = UDim2.new(1, -4, 0, 28), TextWrapped = true,
+	Text = "拖动：先按 G 放鼠标再拖标题栏。游戏中鼠标锁定，点一下=开合。F8 急停。",
+	Font = Enum.Font.Gotham, TextSize = 9.5,
+	TextColor3 = Color3.fromRGB(96, 103, 120), BackgroundTransparency = 1,
+	Size = UDim2.new(1, 0, 0, 26), TextWrapped = true,
 	TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
 	LayoutOrder = order,
 }, body)
 
--- 默认全部折叠：点一下展开一堆，再点收回
-
-
---==================== 展开 / 收起 =====================
+--==================== 展开 / 收起（从右侧滑出）====================
 function setOpened(open)
 	if uiOpened == open then return end
 	uiOpened = open
-	statTxt.Visible = open
 	if open then
+		local pw, ph = rotPanelSize()
+		panel.Size = UDim2.fromOffset(pw, ph)
+		panel.Position = drawerPos(false)
+		panel.Visible = true
+		panel.BackgroundTransparency = 0.05
 		body.Visible = true
-		local pw, ph = panelSize()
-		Tween:Create(island, TweenInfo.new(0.44, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
-			Size = UDim2.fromOffset(pw, ph),
+		Tween:Create(panel, TweenInfo.new(0.26, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+			Position = drawerPos(true),
 		}):Play()
-		Tween:Create(islCorner, TweenInfo.new(0.44, Enum.EasingStyle.Quint), {
-			CornerRadius = UDim.new(0, R_OPEN),
-		}):Play()
-		Tween:Create(islStroke, TweenInfo.new(0.3), { Transparency = 0.05 }):Play()
+		Tween:Create(panStroke, TweenInfo.new(0.24), { Transparency = 0.25 }):Play()
 	else
-		statTxt.Visible = false
-		Tween:Create(island, TweenInfo.new(0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.In), {
-			Size = UDim2.fromOffset(ISL_W, ISL_H),
+		Tween:Create(panel, TweenInfo.new(0.2, Enum.EasingStyle.Quint, Enum.EasingDirection.In), {
+			Position = drawerPos(false),
 		}):Play()
-		Tween:Create(islCorner, TweenInfo.new(0.3, Enum.EasingStyle.Quint), {
-			CornerRadius = UDim.new(0, R_COLLAPSE),
-		}):Play()
-		Tween:Create(islStroke, TweenInfo.new(0.3), { Transparency = 0.15 }):Play()
-		task.delay(0.26, function()
-			if not uiOpened then body.Visible = false end
+		Tween:Create(panStroke, TweenInfo.new(0.2), { Transparency = 0.5 }):Play()
+		task.delay(0.22, function()
+			if not uiOpened then
+				panel.Visible = false
+				body.Visible = false
+			end
 		end)
 	end
 end
 
--- 状态点脉动
+-- 面板里的字刷新：目标数 + 杀手榜 / 警长榜 + 自瞄状态
 task.spawn(function()
-	while island.Parent and alive() do
-		pcall(function()
-			Tween:Create(dotGlow, TweenInfo.new(1.15, Enum.EasingStyle.Sine), {
-				BackgroundTransparency = 0.6,
-			}):Play()
-		end)
-		task.wait(1.15)
-		pcall(function()
-			Tween:Create(dotGlow, TweenInfo.new(1.15, Enum.EasingStyle.Sine), {
-				BackgroundTransparency = 0.9,
-			}):Play()
-		end)
-		task.wait(1.15)
-	end
-end)
-
--- 杀手栏刷新 + 顶部状态
-task.spawn(function()
-	while island.Parent and alive() do
-		pcall(function()
-			statTxt.Text = string.format("目标 %d", #lastTargets)
-		end)
+	while alive() do
+		pcall(function() statTxt.Text = string.format("目标 %d", #lastTargets) end)
 		pcall(refreshHunters)
 		pcall(refreshAimStatus)
 		task.wait(0.35)
 	end
 end)
-
 --==================== 反录屏 ====================
 local function setHidden(v)
 	uiHidden = v
@@ -1722,4 +1700,4 @@ UIS.InputBegan:Connect(function(input, gp)
 	end
 end)
 
-print("[机械脚本] v16 已加载 | RightShift 面板 | F6 显隐 | F7 隐身 | F8 急停")
+print("[机械脚本] v22 已加载 | RightShift 面板 | F6 显隐 | F7 隐身 | F8 急停")
