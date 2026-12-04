@@ -1562,4 +1562,4 @@ UIS.InputBegan:Connect(function(input, gp)
 	end
 end)
 
-print("[机械脚本] v10 已加载 | RightShift 面板 | F6 显隐 | F7 隐身 | F8 紧急停自瞄")
+print("[机械脚本] v16 已加载 | RightShift 面板 | F6 显隐 | F7 隐身 | F8 急停")
