@@ -44,6 +44,7 @@ local CFG = {
 	wallCheck = true, hideOccluded = false, nameSize = IS_MOBILE and 9 or 13,
 	aimWall = false,
 	aimMobileCam = true,   -- 没有鼠标时改用旋转相机（手机走这条）
+	autoUnlockOnOpen = true,  -- 打开面板时自动释放鼠标（关上就只靠 G 键）
 	-- 自瞄：默认「按住右键」，绝不常开，防误触
 	aim = false, aimAlways = true, aimOnlyHunter = false, aimHead = true,
 	smooth = 45, aimFov = 320, showFovRing = true, autoFire = false,
@@ -896,13 +897,32 @@ local function aimStep()
 	end
 end
 
+-- 相机优先级 +10：确保在游戏相机脚本之后执行，不然刚放开就被锁回去
+pcall(function()
+	RunService:BindToRenderStep("MechaMouseRelease", Enum.RenderPriority.Camera.Value + 10, function()
+		if not alive() then return end
+		if isForcedUnlock or (uiOpened and CFG.autoUnlockOnOpen) then
+			pcall(function()
+				UIS.MouseBehavior = Enum.MouseBehavior.Default
+				UIS.MouseIconEnabled = true
+			end)
+		elseif not isForcedUnlock then
+			pcall(function()
+				if UIS.MouseBehavior == Enum.MouseBehavior.Default then
+					UIS.MouseBehavior = Enum.MouseBehavior.LockCenter
+				end
+			end)
+		end
+	end)
+end)
+
 RunService.RenderStepped:Connect(function()
 	if not alive() then return end
 	pcall(renderEsp)
 	pcall(updateRadar)
 	-- 只在按了 G 的时候才释放鼠标。
 	-- 第一人称下放开鼠标就没法转视角，所以绝不能自动放。
-	if isForcedUnlock then
+	if isForcedUnlock or (uiOpened and CFG.autoUnlockOnOpen) then
 		pcall(function()
 			if UIS.MouseBehavior ~= Enum.MouseBehavior.Default then
 				UIS.MouseBehavior = Enum.MouseBehavior.Default
@@ -1518,6 +1538,7 @@ makeToggle(gEsp.inner, "捡枪提醒（谁捡了枪）", true, function(v) CFG.g
 makeSlider(gEsp.inner, "捡枪标记持续", 5, 90, 30, "s", function(v) CFG.gunMarkSec = v end)
 
 local gFun = makeGroup("趣味")
+makeToggle(gFun.inner, "开面板自动放鼠标", true, function(v) CFG.autoUnlockOnOpen = v end)
 local tglMouse = makeToggle(gFun.inner, "释放鼠标（也可按 G）", false, function(v)
 	isForcedUnlock = v
 	pcall(function()
