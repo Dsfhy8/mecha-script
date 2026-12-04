@@ -230,27 +230,33 @@ local toastGui = new("ScreenGui", {
 	DisplayOrder = 1030, ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 }, PARENT)
 local toastFrame = new("Frame", {
-	Size = UDim2.fromOffset(300, 24), Position = UDim2.new(0.5, -150, 0, 60),
-	BackgroundColor3 = Color3.fromRGB(28, 22, 10), BackgroundTransparency = 0.15,
-	BorderSizePixel = 0, Visible = false,
+	Size = UDim2.fromOffset(440, 46), Position = UDim2.new(0.5, -220, 0, 70),
+	BackgroundColor3 = Color3.fromRGB(255, 205, 0), BackgroundTransparency = 0.08,
+	BorderSizePixel = 0, Visible = false, ZIndex = 10,
 }, toastGui)
-corner(toastFrame, 8)
-stroke(toastFrame, Color3.fromRGB(255, 215, 0), 1, 0.2)
+corner(toastFrame, 12)
+local toastStroke = stroke(toastFrame, Color3.fromRGB(120, 80, 0), 2, 0)
 local toastLabel = new("TextLabel", {
-	Text = "", Font = Enum.Font.GothamBold, TextSize = 13,
-	TextColor3 = Color3.fromRGB(255, 235, 130), BackgroundTransparency = 1,
-	Size = UDim2.fromScale(1, 1),
+	Text = "", Font = Enum.Font.GothamBlack, TextSize = 17,
+	TextColor3 = Color3.fromRGB(25, 18, 0), BackgroundTransparency = 1,
+	Size = UDim2.fromScale(1, 1), ZIndex = 11,
 }, toastFrame)
 
 local function pushToast(text)
-	local a = toastLabel
-	a.Text = text
+	toastLabel.Text = text
 	toastFrame.Visible = true
-	toastFrame.BackgroundTransparency = 0.15
-	Tween:Create(toastFrame, TweenInfo.new(3.5), { BackgroundTransparency = 1 }):Play()
-	task.delay(3.6, function()
-		if toastLabel.Text == text then toastFrame.Visible = false end
-	end)
+	toastFrame.BackgroundTransparency = 0.05
+	-- 闪两下抓住注意力
+	for i = 1, 2 do
+		Tween:Create(toastFrame, TweenInfo.new(0.18), { BackgroundTransparency = 0.55 }):Play()
+		task.wait(0.22)
+		Tween:Create(toastFrame, TweenInfo.new(0.18), { BackgroundTransparency = 0.05 }):Play()
+		task.wait(0.22)
+	end
+	task.wait(2.4)
+	Tween:Create(toastFrame, TweenInfo.new(0.5), { BackgroundTransparency = 1 }):Play()
+	task.wait(0.5)
+	if toastLabel.Text == text then toastFrame.Visible = false end
 end
 
 local function markPickup(who, gunName)
@@ -260,43 +266,77 @@ local function markPickup(who, gunName)
 	end
 end
 
--- 判断某个玩家角色里现在有没有这把枪
-local function whoHolds(gunName)
-	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= LP and plr.Character then
-			for _, t in ipairs(plr.Character:GetChildren()) do
-				if t:IsA("Tool") and t.Name == gunName then
-					return plr.Name
-				end
-			end
+-- 判断"新拿到一把枪"：记录每个人已拥有的工具名，只有出现没见过的名字才算捡枪。
+-- 这样切枪（Tool 在 Backpack 和 Character 之间来回搬）不会误报。
+local knownTools = {}
+
+local function snapshotTools(plr)
+	local set = {}
+	if plr.Character then
+		for _, c in ipairs(plr.Character:GetChildren()) do
+			if c:IsA("Tool") then set[c.Name] = true end
 		end
 	end
-	return nil
+	local bp = plr:FindFirstChild("Backpack")
+	if bp then
+		for _, c in ipairs(bp:GetChildren()) do
+			if c:IsA("Tool") then set[c.Name] = true end
+		end
+	end
+	knownTools[plr.Name] = set
+	return set
 end
 
--- 只有"地上的枪消失"才算被捡走。
--- 之前监听角色 ChildAdded 会误判：切枪时 Tool 会重新 Parent 到角色，人人切枪都报警。
-local droppedGunBound = false
-local function bindDroppedGuns()
-	if droppedGunBound then return end
-	local dg = workspace:FindFirstChild("DroppedGuns")
-	if not dg then return end
-	droppedGunBound = true
-	dg.ChildRemoved:Connect(function(g)
-		local nm = tostring(g.Name)
-		task.delay(0.15, function()
-			local who = whoHolds(nm)
-			if who then markPickup(who, nm) end
-		end)
+local function watchPlayerGuns(plr)
+	plr.CharacterAdded:Connect(function()
+		task.wait(1.0)
+		snapshotTools(plr)
 	end)
-end
-bindDroppedGuns()
-task.spawn(function()
-	while alive() do
-		if droppedGunBound then break end
-		bindDroppedGuns()
-		task.wait(1)
+	if plr.Character then snapshotTools(plr) end
+
+	-- 角色里新增工具
+	local function bindChar(ch)
+		ch.ChildAdded:Connect(function(o)
+			if not o:IsA("Tool") then return end
+			local set = knownTools[plr.Name] or snapshotTools(plr)
+			if set[o.Name] then return end          -- 见过的，切枪而已
+			set[o.Name] = true
+			if not NOT_WEAPON[o.Name] then
+				markPickup(plr.Name, o.Name)
+			end
+		end)
 	end
+	plr.CharacterAdded:Connect(bindChar)
+	if plr.Character then bindChar(plr.Character) end
+
+	-- 背包里新增工具（先捡到包里也算）
+	local function bindPacks()
+		local bp = plr:FindFirstChild("Backpack")
+		if not bp then return end
+		bp.ChildAdded:Connect(function(o)
+			if not o:IsA("Tool") then return end
+			local set = knownTools[plr.Name] or snapshotTools(plr)
+			if set[o.Name] then return end
+			set[o.Name] = true
+			if not NOT_WEAPON[o.Name] then
+				markPickup(plr.Name, o.Name)
+			end
+		end)
+	end
+	plr.ChildAdded:Connect(function(o)
+		if o.Name == "Backpack" then
+			snapshotTools(plr)
+			bindPacks()
+		end
+	end)
+	bindPacks()
+end
+
+for _, p in ipairs(Players:GetPlayers()) do
+	if p ~= LP then watchPlayerGuns(p) end
+end
+Players.PlayerAdded:Connect(function(p)
+	if p ~= LP then watchPlayerGuns(p) end
 end)
 
 --==================== ESP ====================
@@ -432,11 +472,23 @@ local function renderEsp()
 				col = Color3.new(col.R * 0.42, col.G * 0.42, col.B * 0.42)
 			end
 
+			-- 捡枪标记：整条金色高亮，方框加粗加亮
+			local pname = t.plr and t.plr.Name
+			local mk = pname and pickupMark[pname]
+			local marked = mk and (os.clock() - mk.t) < CFG.gunMarkSec
+			if marked then
+				col = Color3.fromRGB(255, 215, 0)
+			end
+
 			e.box.Visible = CFG.box
 			e.box.Position = UDim2.fromOffset(x, y)
 			e.box.Size = UDim2.fromOffset(wd, ht)
 			for _, s in ipairs(e.box:GetChildren()) do
-				if s:IsA("UIStroke") then s.Color = col end
+				if s:IsA("UIStroke") then
+					s.Color = col
+					s.Thickness = marked and 4 or 1.3
+					s.Transparency = marked and 0 or 0.1
+				end
 			end
 
 			if CFG.health then
@@ -461,11 +513,8 @@ local function renderEsp()
 					if w then txt = txt .. "  " .. w end
 				end
 				if not vis then txt = txt .. "  墙后" end
-				-- 捡枪标记：谁刚捡了枪，名字前打旗
-				local pname = t.plr and t.plr.Name
-				local mk = pname and pickupMark[pname]
-				if mk and (os.clock() - mk.t) < CFG.gunMarkSec then
-					txt = "⚑ " .. txt
+				if marked then
+					txt = "捡枪了！  " .. txt .. "  (" .. mk.gun .. ")"
 				end
 				-- 字号自适应：标签高度跟着字号走，手机小字号时紧贴方框顶部
 				local ns = CFG.nameSize
@@ -474,7 +523,18 @@ local function renderEsp()
 				e.name.Position = UDim2.fromOffset(x + wd / 2 - 150, y - lblH)
 				e.name.TextSize = ns
 				e.name.Size = UDim2.fromOffset(300, lblH)
-				e.name.TextColor3 = col
+				if marked then
+					e.name.TextColor3 = Color3.fromRGB(20, 18, 0)
+					e.name.BackgroundColor3 = Color3.fromRGB(255, 215, 0)
+					e.name.BackgroundTransparency = 0.05
+					e.name.TextStrokeTransparency = 1
+					e.name.Size = UDim2.fromOffset(340, lblH + 4)
+					e.name.Position = UDim2.fromOffset(x + wd / 2 - 170, y - lblH - 2)
+				else
+					e.name.TextColor3 = col
+					e.name.BackgroundTransparency = 1
+					e.name.TextStrokeTransparency = 0.4
+				end
 				e.name.Text = txt
 			else
 				e.name.Visible = false
@@ -486,9 +546,12 @@ local function renderEsp()
 				local dx, dy = (x + wd / 2) - fromX, (y + ht) - fromY
 				local len = math.sqrt(dx * dx + dy * dy)
 				e.line.Position = UDim2.fromOffset(fromX, fromY)
-				e.line.Size = UDim2.fromOffset(1, len)
+				e.line.Size = UDim2.fromOffset(marked and 3 or 1, len)
 				e.line.Rotation = math.deg(math.atan2(dy, dx)) + 90
-				if CFG.rainbowLine then
+				if marked then
+					e.line.BackgroundColor3 = Color3.fromRGB(255, 215, 0)
+					e.line.BackgroundTransparency = 0
+				elseif CFG.rainbowLine then
 					e.line.BackgroundColor3 = Color3.fromHSV((os.clock() * 0.22 + dist / 260) % 1, 0.85, 1)
 				else
 					e.line.BackgroundColor3 = col
@@ -664,10 +727,11 @@ local lastAimT = os.clock()
 local lastAimDist = nil      -- 过冲检测
 local lockInst, lockTs = nil, 0
 local aimOnSince = 0
+local aimStallT = nil
 
 local AIM_MAX_STEP = 12      -- 每帧最多 12px（6 太肉，用户反馈"没效果"）
 local AIM_DEADZONE = 2.5     -- 死区
-local AIM_MAX_RUN  = 30      -- 连续工作 30 秒强制断开（8 秒太短，正常使用会突然停）
+
 
 local function aimStep()
 	if aimRing then
@@ -730,13 +794,19 @@ local function aimStep()
 
 	local nowT = os.clock()
 
-	-- 连续运行保险：防止异常状态下无限吸附
-	if aimOnSince == 0 then aimOnSince = nowT end
-	if (nowT - aimOnSince) > AIM_MAX_RUN then
+	-- 防失控保险：只在「连续吸附却一直没靠近」时断开，正常跟随不受影响
+	if aimOnSince == 0 then aimOnSince = nowT; aimStallT = nil end
+	if (nowT - aimOnSince) > 600 then
+		-- 10 分钟硬上限（正常一局都到不了）
 		_G.MechaAim = false
 		aimOnSince = 0
 		lastAimDist = nil
 		return
+	end
+	-- 卡死检测：距离 5 秒内完全不缩小，才认为失效
+	if aimStallT and (nowT - aimStallT) > 5 then
+		aimOnSince = 0
+		aimStallT = nil
 	end
 
 	-- 目标粘滞 0.5s：两个目标之间来回拉也是抖动来源
